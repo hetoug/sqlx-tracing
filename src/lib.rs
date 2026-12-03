@@ -14,6 +14,9 @@ pub mod postgres;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
+#[cfg(feature = "mysql")]
+pub mod mysql;
+
 /// Attributes describing the database connection and context.
 /// Used for span enrichment and attribute propagation.
 #[derive(Debug, Default)]
@@ -34,7 +37,8 @@ pub struct PoolBuilder<DB: sqlx::Database> {
     attributes: Attributes,
 }
 
-// this is required because `pool.connect_options().to_url_lossy()` panics with sqlite
+// URL-based attribute extraction — works for TCP-backed drivers (postgres, mysql).
+// Sqlite has its own impl below because `to_url_lossy()` panics on sqlite options.
 #[cfg(feature = "postgres")]
 impl From<sqlx::Pool<sqlx::Postgres>> for PoolBuilder<sqlx::Postgres> {
     /// Create a new builder from an existing SQLx pool.
@@ -54,7 +58,6 @@ impl From<sqlx::Pool<sqlx::Postgres>> for PoolBuilder<sqlx::Postgres> {
     }
 }
 
-// this is required because `pool.connect_options().to_url_lossy()` panics with sqlite
 #[cfg(feature = "sqlite")]
 impl From<sqlx::Pool<sqlx::Sqlite>> for PoolBuilder<sqlx::Sqlite> {
     /// Create a new builder from an existing SQLx pool.
@@ -68,6 +71,25 @@ impl From<sqlx::Pool<sqlx::Sqlite>> for PoolBuilder<sqlx::Sqlite> {
                 .map(String::from),
             port: None,
             database: None,
+        };
+        Self { pool, attributes }
+    }
+}
+
+#[cfg(feature = "mysql")]
+impl From<sqlx::Pool<sqlx::MySql>> for PoolBuilder<sqlx::MySql> {
+    /// Create a new builder from an existing SQLx pool.
+    fn from(pool: sqlx::Pool<sqlx::MySql>) -> Self {
+        use sqlx::ConnectOptions;
+
+        let url = pool.connect_options().to_url_lossy();
+        let attributes = Attributes {
+            name: None,
+            host: url.host_str().map(String::from),
+            port: url.port(),
+            database: url
+                .path_segments()
+                .and_then(|mut segments| segments.next().map(String::from)),
         };
         Self { pool, attributes }
     }
@@ -126,7 +148,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            attributes: Arc::clone(&self.attributes),
+            attributes: self.attributes.clone(),
         }
     }
 }
@@ -138,7 +160,7 @@ where
 {
     /// Convert a SQLx [`Pool`] into a tracing-instrumented [`Pool`].
     fn from(inner: sqlx::Pool<DB>) -> Self {
-        PoolBuilder::from(inner.into()).build()
+        PoolBuilder::from(inner).build()
     }
 }
 
@@ -146,6 +168,14 @@ impl<DB> Pool<DB>
 where
     DB: sqlx::Database,
 {
+    /// Returns the inner sql::Pool
+    ///
+    /// For cases where tracing is not required, or where access to
+    /// sqlx-traits are needed, eg running migrations.
+    pub fn inner(&self) -> sqlx::Pool<DB> {
+        self.inner.clone()
+    }
+
     /// Retrieves a connection and immediately begins a new transaction.
     ///
     /// The returned [`Transaction`] is instrumented for tracing.
@@ -153,6 +183,18 @@ where
         self.inner.begin().await.map(|inner| Transaction {
             inner,
             attributes: self.attributes.clone(),
+        })
+    }
+
+    /// Attempts to retrieve a connection and immediately begins a new transaction if successful.
+    ///
+    /// The returned [`Transaction`] is instrumented for tracing.
+    pub async fn try_begin<'c>(&'c self) -> Result<Option<Transaction<'c, DB>>, sqlx::Error> {
+        self.inner.try_begin().await.map(|t| {
+            t.map(|inner| Transaction {
+                inner,
+                attributes: self.attributes.clone(),
+            })
         })
     }
 
